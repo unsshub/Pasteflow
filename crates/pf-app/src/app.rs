@@ -557,6 +557,7 @@ fn ensure_overlay_window(state: &Rc<AppState>) {
     let ov = OverlayWindow::new(
         &state.app,
         Rc::clone(&state.store),
+        Rc::clone(&state.ephemeral),
         state.paths.thumbs_dir(),
         on_action,
     );
@@ -900,6 +901,13 @@ fn copy_clip_to_clipboard(state: &Rc<AppState>, id: i64) {
         }
         info!(id, "copied clip back to CLIPBOARD");
     }
+    let now = now_unix_ms();
+    if id < 0 {
+        state.ephemeral.borrow_mut().touch(id, now);
+    } else if let Err(e) = state.store.borrow_mut().touch_clip(id, now) {
+        warn!(error = %e, id, "failed to update clip last_used_at");
+    }
+    refresh_open_views(state);
     let st_drain = Rc::clone(state);
     glib::idle_add_local_once(move || {
         drain_buffered_x11_events(&st_drain);
@@ -909,6 +917,44 @@ fn copy_clip_to_clipboard(state: &Rc<AppState>, id: i64) {
 fn handle_ui_action(state: &Rc<AppState>, action: UiAction) {
     match action {
         UiAction::CopyClip(id) => copy_clip_to_clipboard(state, id),
+        UiAction::CopyClipsCombined(ids) => {
+            let mut parts: Vec<String> = Vec::new();
+            for id in ids {
+                let text = if id < 0 {
+                    state.ephemeral.borrow().get_formats(id).and_then(|fmts| {
+                        fmts.iter()
+                            .find(|f| {
+                                f.mime.starts_with("text/") || f.mime == "UTF8_STRING"
+                            })
+                            .map(|f| String::from_utf8_lossy(&f.data).into_owned())
+                    })
+                } else {
+                    state.store.borrow().get_clip_formats(id).ok().and_then(|fmts| {
+                        fmts.iter()
+                            .find(|f| {
+                                f.mime.starts_with("text/") || f.mime == "UTF8_STRING"
+                            })
+                            .map(|f| String::from_utf8_lossy(&f.data).into_owned())
+                    })
+                };
+                if let Some(t) = text {
+                    parts.push(t);
+                }
+            }
+            if !parts.is_empty() {
+                let joined = parts.join("\n");
+                if let Some(ref mut eng) = *state.engine.borrow_mut() {
+                    let _ = eng.own_clipboard(vec![pf_core::model::RawFormat {
+                        mime: "text/plain;charset=utf-8".to_string(),
+                        data: joined.into_bytes(),
+                    }]);
+                }
+                let st_drain = Rc::clone(state);
+                glib::idle_add_local_once(move || {
+                    drain_buffered_x11_events(&st_drain);
+                });
+            }
+        }
         UiAction::DeleteClip(id) => {
             if id < 0 {
                 if let Some(hash) = state.ephemeral.borrow_mut().delete(id)
@@ -919,6 +965,30 @@ fn handle_ui_action(state: &Rc<AppState>, action: UiAction) {
             } else if let Err(e) = state.store.borrow_mut().delete_clip(id) {
                 warn!(error = %e, id, "failed to delete clip");
                 return;
+            }
+            refresh_open_views(state);
+        }
+        UiAction::DeleteClips(ids) => {
+            let mut eph_hashes = Vec::new();
+            let mut db_ids = Vec::new();
+            for id in ids {
+                if id < 0 {
+                    if let Some(hash) = state.ephemeral.borrow_mut().delete(id) {
+                        eph_hashes.push(hash);
+                    }
+                } else {
+                    db_ids.push(id);
+                }
+            }
+            if !eph_hashes.is_empty()
+                && let Some(ref mut eng) = *state.engine.borrow_mut()
+            {
+                let _ = eng.clear_clipboard_if_hash_matches(&eph_hashes);
+            }
+            if !db_ids.is_empty()
+                && let Err(e) = state.store.borrow_mut().delete_clips(&db_ids)
+            {
+                warn!(error = %e, count = db_ids.len(), "failed to bulk delete clips");
             }
             refresh_open_views(state);
         }
@@ -934,6 +1004,30 @@ fn handle_ui_action(state: &Rc<AppState>, action: UiAction) {
                 let _ = state.store.borrow_mut().set_pinned(id, !pinned);
                 refresh_open_views(state);
             }
+        }
+        UiAction::TogglePinClips(ids) => {
+            let db_ids: Vec<i64> = ids.into_iter().filter(|&id| id > 0).collect();
+            if db_ids.is_empty() {
+                return;
+            }
+            // Pin all if any selected clip is unpinned; unpin all if all are already pinned.
+            let any_unpinned = {
+                let store = state.store.borrow();
+                db_ids.iter().any(|&id| {
+                    store
+                        .get_clip(id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| !c.pinned)
+                })
+            };
+            {
+                let mut store = state.store.borrow_mut();
+                for id in db_ids {
+                    let _ = store.set_pinned(id, any_unpinned);
+                }
+            }
+            refresh_open_views(state);
         }
         UiAction::TogglePause => toggle_pause(state),
         UiAction::ClearUnpinned => match state.store.borrow_mut().clear_history(false) {
@@ -982,7 +1076,21 @@ fn handle_ui_action(state: &Rc<AppState>, action: UiAction) {
             set_clip_expiry(state, clip_id, secs);
         }
         UiAction::AddToQueue(clip_id) => {
-            if state.store.borrow_mut().queue_enqueue(clip_id).is_ok() {
+            if clip_id > 0 && state.store.borrow_mut().queue_enqueue(clip_id).is_ok() {
+                sync_queue_indicators(state);
+            }
+        }
+        UiAction::AddClipsToQueue(ids) => {
+            let mut added = false;
+            {
+                let mut store = state.store.borrow_mut();
+                for id in ids {
+                    if id > 0 && store.queue_enqueue(id).is_ok() {
+                        added = true;
+                    }
+                }
+            }
+            if added {
                 sync_queue_indicators(state);
             }
         }
@@ -1027,6 +1135,36 @@ fn handle_ui_action(state: &Rc<AppState>, action: UiAction) {
                     if st_c.store.borrow_mut().move_to_space(clip_id, space_id).is_ok() {
                         refresh_open_views(&st_c);
                     }
+                }),
+            );
+        }
+        UiAction::PromptMoveClips(ids) => {
+            let db_ids: Vec<i64> = ids.into_iter().filter(|&id| id > 0).collect();
+            if db_ids.is_empty() {
+                return;
+            }
+            let spaces = state.store.borrow().list_spaces().unwrap_or_default();
+            let cur = state
+                .store
+                .borrow()
+                .get_clip(db_ids[0])
+                .ok()
+                .flatten()
+                .map(|c| c.space_id)
+                .unwrap_or(1);
+            let st_c = Rc::clone(state);
+            show_move_to_space_dialog(
+                &state.app,
+                &spaces,
+                cur,
+                Rc::new(move |space_id| {
+                    {
+                        let mut store = st_c.store.borrow_mut();
+                        for &id in &db_ids {
+                            let _ = store.move_to_space(id, space_id);
+                        }
+                    }
+                    refresh_open_views(&st_c);
                 }),
             );
         }
@@ -1444,6 +1582,11 @@ fn handle_captured_clip(state: &Rc<AppState>, raw: &RawClip, cfg: &Config) -> bo
         }
         Ok(InsertOutcome::Deduplicated(rec)) => {
             info!(id = rec.id, copy_count = rec.copy_count, "deduplicated clip");
+            if let Some(secs) = cfg.default_expiry_secs {
+                let exp = EphemeralStore::default_expiry_ms_from_now(secs);
+                let _ = state.store.borrow_mut().set_clip_expiry(rec.id, Some(exp));
+                arm_next_expiry_timer(state);
+            }
             if state.queue.borrow().universal_paste {
                 let _ = state.store.borrow_mut().queue_enqueue(rec.id);
                 sync_queue_indicators(state);

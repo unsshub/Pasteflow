@@ -27,6 +27,41 @@ pub enum SettingsAction {
     OpenDataFolder,
 }
 
+const DEFAULT_EXPIRY_PRESETS: &[(&str, Option<u64>)] = &[
+    ("Never (keep in history)", None),
+    ("15 seconds", Some(15)),
+    ("30 seconds", Some(30)),
+    ("1 minute", Some(60)),
+    ("5 minutes", Some(300)),
+    ("15 minutes", Some(900)),
+    ("30 minutes", Some(1_800)),
+    ("1 hour", Some(3_600)),
+    ("6 hours", Some(21_600)),
+    ("24 hours", Some(86_400)),
+    ("7 days", Some(604_800)),
+    ("Custom…", None),
+];
+
+const CUSTOM_EXPIRY_IDX: u32 = (DEFAULT_EXPIRY_PRESETS.len() - 1) as u32;
+const CUSTOM_UNITS: &[(&str, u64)] = &[
+    ("Seconds", 1),
+    ("Minutes", 60),
+    ("Hours", 3_600),
+    ("Days", 86_400),
+];
+
+fn decompose_custom_expiry(secs: u64) -> (f64, u32) {
+    if secs >= 86_400 && secs % 86_400 == 0 {
+        ((secs / 86_400) as f64, 3)
+    } else if secs >= 3_600 && secs % 3_600 == 0 {
+        ((secs / 3_600) as f64, 2)
+    } else if secs >= 60 && secs % 60 == 0 {
+        ((secs / 60) as f64, 1)
+    } else {
+        (secs.max(5) as f64, 0)
+    }
+}
+
 /// Apply theme (`system` | `light` | `dark`) for this process only (Mint-Y friendly).
 pub fn apply_theme(theme: &str) {
     let Some(settings) = gtk4::Settings::default() else {
@@ -162,6 +197,77 @@ pub fn show_settings_window(
 
     // --- 3. Privacy ---
     let priv_box = make_page();
+
+    let def_exp_row = GtkBox::new(Orientation::Horizontal, 8);
+    let def_exp_lbl = Label::builder()
+        .label("Default auto-expire for new clips:")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let def_exp_names: Vec<&str> = DEFAULT_EXPIRY_PRESETS.iter().map(|(n, _)| *n).collect();
+    let def_exp_dd = DropDown::new(
+        Some(StringList::new(&def_exp_names)),
+        gtk4::Expression::NONE,
+    );
+    def_exp_dd.set_tooltip_text(Some(
+        "Automatically delete every new clip (and clear clipboard) after this time; ≤ 1 h clips stay in RAM only",
+    ));
+    def_exp_row.append(&def_exp_lbl);
+    def_exp_row.append(&def_exp_dd);
+    priv_box.append(&def_exp_row);
+
+    let custom_exp_row = GtkBox::new(Orientation::Horizontal, 8);
+    let custom_exp_lbl = Label::builder()
+        .label("Custom expiry duration:")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let custom_exp_spin = SpinButton::with_range(1.0, 9999.0, 1.0);
+    let unit_names: Vec<&str> = CUSTOM_UNITS.iter().map(|(n, _)| *n).collect();
+    let custom_unit_dd = DropDown::new(
+        Some(StringList::new(&unit_names)),
+        gtk4::Expression::NONE,
+    );
+    custom_exp_row.append(&custom_exp_lbl);
+    custom_exp_row.append(&custom_exp_spin);
+    custom_exp_row.append(&custom_unit_dd);
+    priv_box.append(&custom_exp_row);
+
+    match config.default_expiry_secs {
+        None => {
+            def_exp_dd.set_selected(0);
+            custom_exp_spin.set_value(5.0);
+            custom_unit_dd.set_selected(1);
+            custom_exp_row.set_visible(false);
+        }
+        Some(secs) => {
+            if let Some(idx) = DEFAULT_EXPIRY_PRESETS
+                .iter()
+                .position(|(_, v)| *v == Some(secs))
+            {
+                def_exp_dd.set_selected(idx as u32);
+                let (v, u) = decompose_custom_expiry(secs);
+                custom_exp_spin.set_value(v);
+                custom_unit_dd.set_selected(u);
+                custom_exp_row.set_visible(false);
+            } else {
+                def_exp_dd.set_selected(CUSTOM_EXPIRY_IDX);
+                let (v, u) = decompose_custom_expiry(secs);
+                custom_exp_spin.set_value(v);
+                custom_unit_dd.set_selected(u);
+                custom_exp_row.set_visible(true);
+            }
+        }
+    }
+    {
+        let custom_row_c = custom_exp_row.clone();
+        def_exp_dd.connect_selected_notify(move |dd| {
+            custom_row_c.set_visible(dd.selected() == CUSTOM_EXPIRY_IDX);
+        });
+    }
+
+    priv_box.append(&Separator::new(Orientation::Horizontal));
+
     let secret_chk = CheckButton::with_label("Detect secret-looking clips (API keys, JWTs, OTPs) and store in RAM only");
     secret_chk.set_active(config.detect_secrets);
     priv_box.append(&secret_chk);
@@ -344,6 +450,19 @@ pub fn show_settings_window(
                 .collect();
             next.detect_secrets = secret_chk.is_active();
             next.secret_expiry_secs = sec_spin.value() as u64;
+            let sel_exp = def_exp_dd.selected();
+            next.default_expiry_secs = if sel_exp == CUSTOM_EXPIRY_IDX {
+                let mult = CUSTOM_UNITS
+                    .get(custom_unit_dd.selected() as usize)
+                    .map(|(_, m)| *m)
+                    .unwrap_or(60);
+                let total = (custom_exp_spin.value().max(1.0) as u64).saturating_mul(mult);
+                Some(total.max(5))
+            } else {
+                DEFAULT_EXPIRY_PRESETS
+                    .get(sel_exp as usize)
+                    .and_then(|(_, v)| *v)
+            };
             next.theme = match theme_dd.selected() {
                 1 => "light",
                 2 => "dark",

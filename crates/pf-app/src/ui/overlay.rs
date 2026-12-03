@@ -13,7 +13,7 @@ use gtk4::{
     SignalListItemFactory, SingleSelection, Window, gdk, pango,
 };
 use pf_core::model::{ClipFilter, ClipKind, ClipRecord, now_unix_ms};
-use pf_store::Store;
+use pf_store::{EphemeralStore, Store};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -57,16 +57,20 @@ pub struct OverlayWindow {
     pill_buttons: Rc<Vec<Button>>,
     model: gio::ListStore,
     selection: SingleSelection,
+    list_view: ListView,
+    scrolled: ScrolledWindow,
     filter_idx: Rc<Cell<usize>>,
     previous_window: Rc<Cell<Option<u32>>>,
     last_shown_at: Rc<Cell<Instant>>,
     store: Rc<RefCell<Store>>,
+    ephemeral: Rc<RefCell<EphemeralStore>>,
 }
 
 impl OverlayWindow {
     pub fn new(
         app: &Application,
         store: Rc<RefCell<Store>>,
+        ephemeral: Rc<RefCell<EphemeralStore>>,
         thumbs_dir: PathBuf,
         on_action: Rc<dyn Fn(OverlayAction)>,
     ) -> Self {
@@ -123,22 +127,42 @@ impl OverlayWindow {
         }
         let pill_buttons = Rc::new(pill_btns_vec);
 
+        // Recycled ListView of pastel cards (latest 50 clips)
+        let factory = build_overlay_row_factory(thumbs_dir);
+        let list_view = ListView::new(Some(selection.clone()), Some(factory));
+        list_view.add_css_class("pf-card-list");
+        list_view.set_single_click_activate(true);
+
+        let scrolled = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&list_view)
+            .build();
+
         for (idx, btn) in pill_buttons.iter().enumerate() {
             let pills_c = Rc::clone(&pill_buttons);
             let fidx_c = Rc::clone(&filter_idx);
             let store_c = Rc::clone(&store);
+            let eph_c = Rc::clone(&ephemeral);
             let model_c = model.clone();
             let sel_c = selection.clone();
+            let lv_c = list_view.clone();
+            let scroll_c = scrolled.clone();
             let search_c = search_entry.clone();
             btn.connect_clicked(move |_| {
                 fidx_c.set(idx);
                 update_active_pill(&pills_c, idx);
                 reload_overlay_list(
                     &store_c.borrow(),
+                    &eph_c.borrow(),
                     &model_c,
                     &sel_c,
+                    &lv_c,
+                    &scroll_c,
                     FILTER_CYCLE[idx].0,
                     search_c.text().as_str(),
+                    true,
                 );
             });
         }
@@ -149,12 +173,6 @@ impl OverlayWindow {
             .child(&filter_bar)
             .build();
         vbox.append(&filter_scroll);
-
-        // Recycled ListView of pastel cards (latest 50 clips)
-        let factory = build_overlay_row_factory(thumbs_dir);
-        let list_view = ListView::new(Some(selection.clone()), Some(factory));
-        list_view.add_css_class("pf-card-list");
-        list_view.set_single_click_activate(true);
 
         let previous_window = Rc::new(Cell::new(None));
         let last_shown_at = Rc::new(Cell::new(Instant::now() - Duration::from_secs(10)));
@@ -181,12 +199,6 @@ impl OverlayWindow {
             });
         }
 
-        let scrolled = ScrolledWindow::builder()
-            .hscrollbar_policy(PolicyType::Never)
-            .vexpand(true)
-            .hexpand(true)
-            .child(&list_view)
-            .build();
         vbox.append(&scrolled);
 
         let footer = Label::new(Some(
@@ -226,15 +238,22 @@ impl OverlayWindow {
         {
             let model_c = model.clone();
             let sel_c = selection.clone();
+            let lv_c = list_view.clone();
+            let scroll_c = scrolled.clone();
             let store_c = Rc::clone(&store);
+            let eph_c = Rc::clone(&ephemeral);
             let fidx_c = Rc::clone(&filter_idx);
             search_entry.connect_search_changed(move |entry| {
                 reload_overlay_list(
                     &store_c.borrow(),
+                    &eph_c.borrow(),
                     &model_c,
                     &sel_c,
+                    &lv_c,
+                    &scroll_c,
                     FILTER_CYCLE[fidx_c.get()].0,
                     entry.text().as_str(),
+                    true,
                 );
             });
         }
@@ -245,11 +264,14 @@ impl OverlayWindow {
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
             let sel_c = selection.clone();
             let model_c = model.clone();
+            let lv_c = list_view.clone();
+            let scroll_c = scrolled.clone();
             let search_c = search_entry.clone();
             let pills_c = Rc::clone(&pill_buttons);
             let fidx_c = Rc::clone(&filter_idx);
             let prev_c = Rc::clone(&previous_window);
             let store_c = Rc::clone(&store);
+            let eph_c = Rc::clone(&ephemeral);
             let act_c = Rc::clone(&on_action);
             let win_weak = window.downgrade();
 
@@ -293,10 +315,14 @@ impl OverlayWindow {
                     update_active_pill(&pills_c, next_idx);
                     reload_overlay_list(
                         &store_c.borrow(),
+                        &eph_c.borrow(),
                         &model_c,
                         &sel_c,
+                        &lv_c,
+                        &scroll_c,
                         FILTER_CYCLE[next_idx].0,
                         search_c.text().as_str(),
+                        true,
                     );
                     return glib::Propagation::Stop;
                 }
@@ -379,10 +405,13 @@ impl OverlayWindow {
             pill_buttons,
             model,
             selection,
+            list_view,
+            scrolled,
             filter_idx,
             previous_window,
             last_shown_at,
             store,
+            ephemeral,
         }
     }
 
@@ -425,7 +454,17 @@ impl OverlayWindow {
         if !self.search_entry.text().is_empty() {
             self.search_entry.set_text("");
         }
-        self.refresh();
+        reload_overlay_list(
+            &self.store.borrow(),
+            &self.ephemeral.borrow(),
+            &self.model,
+            &self.selection,
+            &self.list_view,
+            &self.scrolled,
+            FILTER_CYCLE[0].0,
+            "",
+            true,
+        );
 
         gtk4::prelude::WidgetExt::realize(&self.window);
         if let Some(xid) = self.xid() {
@@ -451,10 +490,14 @@ impl OverlayWindow {
     pub fn refresh(&self) {
         reload_overlay_list(
             &self.store.borrow(),
+            &self.ephemeral.borrow(),
             &self.model,
             &self.selection,
+            &self.list_view,
+            &self.scrolled,
             FILTER_CYCLE[self.filter_idx.get()].0,
             self.search_entry.text().as_str(),
+            false,
         );
     }
 }
@@ -493,13 +536,18 @@ fn key_to_digit(key: gdk::Key) -> Option<u32> {
 
 fn reload_overlay_list(
     store: &Store,
+    ephemeral: &EphemeralStore,
     model: &gio::ListStore,
     selection: &SingleSelection,
+    list_view: &ListView,
+    scrolled: &ScrolledWindow,
     kind: Option<ClipKind>,
     query: &str,
+    reset_selection: bool,
 ) {
+    let q_trim = query.trim();
     let filter = ClipFilter {
-        query: if query.trim().is_empty() {
+        query: if q_trim.is_empty() {
             None
         } else {
             Some(query.to_string())
@@ -508,15 +556,21 @@ fn reload_overlay_list(
         limit: 50,
         ..Default::default()
     };
-    let clips = store.list_clips(&filter).unwrap_or_default();
-    let objects: Vec<glib::BoxedAnyObject> = clips
+    let persistent = store.list_clips(&filter).unwrap_or_default();
+    let eph: Vec<ClipRecord> = ephemeral
+        .list()
         .into_iter()
-        .map(glib::BoxedAnyObject::new)
+        .filter(|c| kind.is_none_or(|k| c.kind == k))
+        .filter(|c| {
+            q_trim.is_empty()
+                || c.preview
+                    .to_ascii_lowercase()
+                    .contains(&q_trim.to_ascii_lowercase())
+        })
         .collect();
-    model.splice(0, model.n_items(), &objects);
-    if model.n_items() > 0 {
-        selection.set_selected(0);
-    }
+    let mut clips = super::merge_and_sort_clips(persistent, eph);
+    clips.truncate(50);
+    super::sync_clip_list_view(model, selection, list_view, scrolled, clips, reset_selection);
 }
 
 struct OverlayRowWidgets {

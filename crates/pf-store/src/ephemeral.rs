@@ -145,6 +145,16 @@ impl EphemeralStore {
         Some(removed.record.content_hash)
     }
 
+    /// Update an ephemeral clip's `last_used_at` timestamp so it rises to the top on re-copy.
+    pub fn touch(&mut self, id: i64, now_ms: i64) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.record.id == id) {
+            entry.record.last_used_at = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clear(&mut self) -> Vec<[u8; 32]> {
         let hashes = self
             .entries
@@ -239,5 +249,29 @@ mod tests {
         assert_eq!(purged.len(), 1);
         assert_eq!(purged[0], rec.content_hash);
         assert!(eph.is_empty());
+    }
+
+    #[test]
+    fn ephemeral_touch_bumps_to_top() {
+        let mut eph = EphemeralStore::new();
+        let mk = |s: &str, ts: i64| RawClip {
+            selection: SelectionKind::Clipboard,
+            formats: vec![RawFormat {
+                mime: "UTF8_STRING".to_string(),
+                data: s.as_bytes().to_vec(),
+            }],
+            source_app: None,
+            owner_pid: None,
+            captured_at_ms: ts,
+        };
+        let a = eph.insert_raw(&mk("first-secret", 100), ClipKind::Text, Some("first-secret"), false, 99_000);
+        let b = eph.insert_raw(&mk("second-secret", 200), ClipKind::Text, Some("second-secret"), false, 99_000);
+
+        let before: Vec<i64> = eph.list().into_iter().map(|c| c.id).collect();
+        assert_eq!(before, vec![b.id, a.id]);
+
+        assert!(eph.touch(a.id, 300));
+        let after: Vec<i64> = eph.list().into_iter().map(|c| c.id).collect();
+        assert_eq!(after, vec![a.id, b.id]);
     }
 }

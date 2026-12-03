@@ -8,10 +8,10 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, DragSource, DrawingArea,
-    DropTarget, EventControllerKey, Image, Label, ListBox, ListBoxRow, ListItem, ListView,
-    Orientation, Paned, PolicyType, ScrolledWindow, SearchEntry, Separator, SignalListItemFactory,
-    SingleSelection, Stack, ToggleButton, gdk, pango,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DragSource,
+    DrawingArea, DropTarget, EventControllerKey, Image, Label, ListBox, ListBoxRow, ListItem,
+    ListView, MultiSelection, Orientation, Paned, PolicyType, ScrolledWindow, SearchEntry,
+    Separator, SignalListItemFactory, Stack, ToggleButton, gdk, pango,
 };
 use pf_core::model::{ClipFilter, ClipKind, ClipRecord, now_unix_ms};
 use pf_store::{EphemeralStore, Store};
@@ -24,8 +24,11 @@ use std::rc::Rc;
 pub enum UiAction {
     CopyClip(i64),
     CopyText(String),
+    CopyClipsCombined(Vec<i64>),
     DeleteClip(i64),
+    DeleteClips(Vec<i64>),
     TogglePin(i64),
+    TogglePinClips(Vec<i64>),
     TogglePause,
     ClearUnpinned,
     OpenShortcuts,
@@ -37,12 +40,14 @@ pub enum UiAction {
     SetLanguage { clip_id: i64, lang: String },
     SetExpiry { clip_id: i64, secs: Option<u64> },
     AddToQueue(i64),
+    AddClipsToQueue(Vec<i64>),
     Queue(QueueUiAction),
     ToggleUniversalPasteShortcut,
     NewSpace,
     EditSpace(i64),
     MoveClipToSpace { clip_id: i64, space_id: i64 },
     PromptMoveClip(i64),
+    PromptMoveClips(Vec<i64>),
     PromptRenameClip(i64),
 }
 
@@ -59,13 +64,17 @@ struct NavSelection {
 pub struct MainWindow {
     window: ApplicationWindow,
     model: gio::ListStore,
-    selection: SingleSelection,
+    selection: MultiSelection,
+    list_view: ListView,
+    scrolled: ScrolledWindow,
     search_entry: SearchEntry,
+    select_btn: ToggleButton,
     stack: Stack,
     queue_view: Rc<QueueView>,
     queue_badge: Label,
     spaces_list: ListBox,
     spaces_ids: Rc<RefCell<Vec<i64>>>,
+    reloading_spaces: Rc<Cell<bool>>,
     paused_banner: Label,
     pause_btn: ToggleButton,
     theme_btn: Button,
@@ -290,6 +299,12 @@ impl MainWindow {
             .build();
         toolbar.append(&pause_btn);
 
+        let select_btn = ToggleButton::builder()
+            .icon_name("object-select-symbolic")
+            .tooltip_text("Select multiple clips (Ctrl+Click / Shift+Click / Ctrl+A)")
+            .build();
+        toolbar.append(&select_btn);
+
         let clear_btn = Button::builder()
             .icon_name("edit-clear-all-symbolic")
             .tooltip_text("Clear unpinned history")
@@ -327,12 +342,93 @@ impl MainWindow {
         paused_banner.add_css_class("pf-paused-banner");
         paused_banner.set_visible(initial_paused);
         content_vbox.append(&paused_banner);
+
+        // Contextual bulk action bar (shown when Select mode is ON or ≥ 2 clips are selected)
+        let bulk_bar = GtkBox::new(Orientation::Horizontal, 6);
+        bulk_bar.add_css_class("pf-bulk-bar");
+        bulk_bar.set_visible(false);
+
+        let bulk_count_lbl = Label::new(Some("Select clips…"));
+        bulk_count_lbl.add_css_class("pf-bulk-count");
+        bulk_count_lbl.set_xalign(0.0);
+        bulk_count_lbl.set_hexpand(true);
+        bulk_bar.append(&bulk_count_lbl);
+
+        let bulk_select_all_btn = Button::builder()
+            .label("Select All")
+            .tooltip_text("Select all visible clips (Ctrl+A)")
+            .focus_on_click(false)
+            .build();
+        bulk_select_all_btn.add_css_class("pf-bulk-btn");
+        bulk_bar.append(&bulk_select_all_btn);
+
+        let bulk_pin_btn = Button::builder()
+            .icon_name("starred-symbolic")
+            .tooltip_text("Pin / Unpin selected (Ctrl+P)")
+            .focus_on_click(false)
+            .sensitive(false)
+            .build();
+        bulk_pin_btn.add_css_class("pf-bulk-btn");
+        bulk_bar.append(&bulk_pin_btn);
+
+        let bulk_move_btn = Button::builder()
+            .icon_name("folder-symbolic")
+            .tooltip_text("Move selected to Space (Ctrl+M)")
+            .focus_on_click(false)
+            .sensitive(false)
+            .build();
+        bulk_move_btn.add_css_class("pf-bulk-btn");
+        bulk_bar.append(&bulk_move_btn);
+
+        let bulk_queue_btn = Button::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text("Add selected to Paste Queue (Ctrl+Q)")
+            .focus_on_click(false)
+            .sensitive(false)
+            .build();
+        bulk_queue_btn.add_css_class("pf-bulk-btn");
+        bulk_bar.append(&bulk_queue_btn);
+
+        let bulk_copy_btn = Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text("Copy selected clips combined")
+            .focus_on_click(false)
+            .sensitive(false)
+            .build();
+        bulk_copy_btn.add_css_class("pf-bulk-btn");
+        bulk_bar.append(&bulk_copy_btn);
+
+        let bulk_del_btn = Button::builder()
+            .icon_name("user-trash-symbolic")
+            .label("Delete")
+            .tooltip_text("Delete selected clips (Del)")
+            .focus_on_click(false)
+            .sensitive(false)
+            .build();
+        bulk_del_btn.add_css_class("pf-bulk-btn");
+        bulk_del_btn.add_css_class("pf-bulk-delete");
+        bulk_bar.append(&bulk_del_btn);
+
+        let bulk_clear_btn = Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Clear selection (Esc)")
+            .has_frame(false)
+            .focus_on_click(false)
+            .build();
+        bulk_bar.append(&bulk_clear_btn);
+
+        content_vbox.append(&bulk_bar);
         content_vbox.append(&Separator::new(Orientation::Horizontal));
 
-        // Clip ListView (recycled rows)
+        // Clip ListView (recycled rows with native MultiSelection + optional checkboxes)
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let selection = SingleSelection::new(Some(model.clone()));
-        let factory = build_row_factory(thumbs_dir, Rc::clone(&on_action));
+        let selection = MultiSelection::new(Some(model.clone()));
+        let factory = build_row_factory(
+            thumbs_dir,
+            selection.clone(),
+            select_btn.clone(),
+            Rc::clone(&on_action),
+        );
         let list_view = ListView::new(Some(selection.clone()), Some(factory));
         list_view.add_css_class("pf-card-list");
         list_view.set_single_click_activate(false);
@@ -412,16 +508,124 @@ impl MainWindow {
         main_stack.add_named(queue_view.widget(), Some("queue"));
         content_vbox.append(&main_stack);
 
-        // Update detail panel whenever selection changes
+        // Update detail panel and bulk action bar whenever selection changes
+        let sync_bulk_bar: Rc<dyn Fn()> = {
+            let sel_c = selection.clone();
+            let sb_c = select_btn.clone();
+            let bar_c = bulk_bar.clone();
+            let lbl_c = bulk_count_lbl.clone();
+            let del_c = bulk_del_btn.clone();
+            let pin_c = bulk_pin_btn.clone();
+            let move_c = bulk_move_btn.clone();
+            let queue_c = bulk_queue_btn.clone();
+            let copy_c = bulk_copy_btn.clone();
+            Rc::new(move || {
+                let count = sel_c.selection().size();
+                let show = sb_c.is_active() || count > 1;
+                bar_c.set_visible(show);
+                if count == 0 {
+                    lbl_c.set_text("Select clips…");
+                } else {
+                    lbl_c.set_text(&format!("{count} selected"));
+                }
+                let has_any = count > 0;
+                del_c.set_sensitive(has_any);
+                pin_c.set_sensitive(has_any);
+                move_c.set_sensitive(has_any);
+                queue_c.set_sensitive(has_any);
+                copy_c.set_sensitive(has_any);
+            })
+        };
+
         {
             let dp = Rc::clone(&detail_panel);
-            selection.connect_selected_item_notify(move |sel| {
-                if let Some(obj) = sel.selected_item()
+            let sync_bar = Rc::clone(&sync_bulk_bar);
+            selection.connect_selection_changed(move |sel, _pos, _n| {
+                sync_bar();
+                let positions = super::bitset_positions(&sel.selection());
+                if let Some(&first_pos) = positions.first()
+                    && let Some(obj) = sel.item(first_pos)
                     && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
                 {
                     dp.show_clip(&boxed.borrow::<ClipRecord>());
                 } else {
                     dp.clear();
+                }
+            });
+        }
+
+        // Wire Select mode toggle & bulk action bar buttons
+        {
+            let sel_c = selection.clone();
+            let sync_bar = Rc::clone(&sync_bulk_bar);
+            select_btn.connect_toggled(move |btn| {
+                if btn.is_active() && sel_c.selection().size() <= 1 {
+                    sel_c.unselect_all();
+                }
+                sync_bar();
+            });
+        }
+        {
+            let sel_c = selection.clone();
+            bulk_select_all_btn.connect_clicked(move |_| {
+                sel_c.select_all();
+            });
+        }
+        {
+            let sel_c = selection.clone();
+            let sb_c = select_btn.clone();
+            bulk_clear_btn.connect_clicked(move |_| {
+                sel_c.unselect_all();
+                sb_c.set_active(false);
+            });
+        }
+        {
+            let sel_c = selection.clone();
+            let act_c = Rc::clone(&on_action);
+            bulk_del_btn.connect_clicked(move |_| {
+                let ids = selected_clip_ids(&sel_c);
+                if !ids.is_empty() {
+                    act_c(UiAction::DeleteClips(ids));
+                }
+            });
+        }
+        {
+            let sel_c = selection.clone();
+            let act_c = Rc::clone(&on_action);
+            bulk_pin_btn.connect_clicked(move |_| {
+                let ids = selected_clip_ids(&sel_c);
+                if !ids.is_empty() {
+                    act_c(UiAction::TogglePinClips(ids));
+                }
+            });
+        }
+        {
+            let sel_c = selection.clone();
+            let act_c = Rc::clone(&on_action);
+            bulk_move_btn.connect_clicked(move |_| {
+                let ids = selected_clip_ids(&sel_c);
+                if !ids.is_empty() {
+                    act_c(UiAction::PromptMoveClips(ids));
+                }
+            });
+        }
+        {
+            let sel_c = selection.clone();
+            let act_c = Rc::clone(&on_action);
+            bulk_queue_btn.connect_clicked(move |_| {
+                let ids = selected_clip_ids(&sel_c);
+                if !ids.is_empty() {
+                    act_c(UiAction::AddClipsToQueue(ids));
+                }
+            });
+        }
+        {
+            let sel_c = selection.clone();
+            let act_c = Rc::clone(&on_action);
+            bulk_copy_btn.connect_clicked(move |_| {
+                let ids = selected_clip_ids(&sel_c);
+                if !ids.is_empty() {
+                    act_c(UiAction::CopyClipsCombined(ids));
                 }
             });
         }
@@ -444,17 +648,22 @@ impl MainWindow {
         window.set_child(Some(&root_hbox));
 
         let nav_state = Rc::new(RefCell::new(NavSelection::default()));
+        let reloading_spaces = Rc::new(Cell::new(false));
 
         let main_win = Self {
             window,
             model,
             selection,
+            list_view,
+            scrolled,
             search_entry,
+            select_btn,
             stack,
             queue_view,
             queue_badge,
             spaces_list: spaces_list.clone(),
             spaces_ids: Rc::clone(&spaces_ids),
+            reloading_spaces: Rc::clone(&reloading_spaces),
             paused_banner,
             pause_btn,
             theme_btn: theme_btn.clone(),
@@ -500,8 +709,12 @@ impl MainWindow {
         // Wire search live refresh
         {
             let model_c = main_win.model.clone();
+            let sel_c = main_win.selection.clone();
+            let lv_c = main_win.list_view.clone();
+            let scroll_c = main_win.scrolled.clone();
             let stack_c = main_win.stack.clone();
             let status_c = main_win.status_label.clone();
+            let sb_c = main_win.select_btn.clone();
             let nav_c = Rc::clone(&main_win.nav_state);
             let store_c = Rc::clone(&main_win.store);
             let eph_c = Rc::clone(&main_win.ephemeral);
@@ -510,10 +723,15 @@ impl MainWindow {
                     &store_c.borrow(),
                     &eph_c.borrow(),
                     &model_c,
+                    &sel_c,
+                    &lv_c,
+                    &scroll_c,
                     &stack_c,
                     &status_c,
                     &nav_c.borrow(),
                     entry.text().as_str(),
+                    true,
+                    sb_c.is_active(),
                 );
             });
         }
@@ -521,8 +739,12 @@ impl MainWindow {
         // Wire sidebar selection
         {
             let model_c = main_win.model.clone();
+            let sel_c = main_win.selection.clone();
+            let lv_c = main_win.list_view.clone();
+            let scroll_c = main_win.scrolled.clone();
             let stack_c = main_win.stack.clone();
             let status_c = main_win.status_label.clone();
+            let sb_c = main_win.select_btn.clone();
             let nav_c = Rc::clone(&main_win.nav_state);
             let store_c = Rc::clone(&main_win.store);
             let eph_c = Rc::clone(&main_win.ephemeral);
@@ -549,10 +771,15 @@ impl MainWindow {
                             &store_c.borrow(),
                             &eph_c.borrow(),
                             &model_c,
+                            &sel_c,
+                            &lv_c,
+                            &scroll_c,
                             &stack_c,
                             &status_c,
                             &nav_c.borrow(),
                             search_c.text().as_str(),
+                            true,
+                            sb_c.is_active(),
                         );
                     }
                 }
@@ -562,8 +789,12 @@ impl MainWindow {
         // Wire Spaces sidebar selection
         {
             let model_c = main_win.model.clone();
+            let sel_c = main_win.selection.clone();
+            let lv_c = main_win.list_view.clone();
+            let scroll_c = main_win.scrolled.clone();
             let stack_c = main_win.stack.clone();
             let status_c = main_win.status_label.clone();
+            let sb_c = main_win.select_btn.clone();
             let nav_c = Rc::clone(&main_win.nav_state);
             let store_c = Rc::clone(&main_win.store);
             let eph_c = Rc::clone(&main_win.ephemeral);
@@ -571,7 +802,11 @@ impl MainWindow {
             let mstack_c = main_stack.clone();
             let nav_list_c = nav_list.clone();
             let sp_ids_c = Rc::clone(&spaces_ids);
+            let reloading_c = Rc::clone(&reloading_spaces);
             spaces_list.connect_row_selected(move |_lb, row_opt| {
+                if reloading_c.get() {
+                    return;
+                }
                 let Some(row) = row_opt else { return };
                 let idx = row.index();
                 if idx < 0 {
@@ -588,20 +823,26 @@ impl MainWindow {
                         &store_c.borrow(),
                         &eph_c.borrow(),
                         &model_c,
+                        &sel_c,
+                        &lv_c,
+                        &scroll_c,
                         &stack_c,
                         &status_c,
                         &nav_c.borrow(),
                         search_c.text().as_str(),
+                        true,
+                        sb_c.is_active(),
                     );
                 }
             });
         }
 
-        // Wire window keyboard shortcuts (Ctrl+F, Esc, Delete, Ctrl+P, Enter)
+        // Wire window keyboard shortcuts (Ctrl+F, Ctrl+A, Esc, Delete, Ctrl+P/Q/M, F2, Enter)
         {
             let key_ctrl = EventControllerKey::new();
             let search_c = main_win.search_entry.clone();
             let sel_c = main_win.selection.clone();
+            let sb_c = main_win.select_btn.clone();
             let win_weak = main_win.window.downgrade();
             let act_c = Rc::clone(&on_action);
             let dt_btn = detail_toggle_btn.clone();
@@ -621,39 +862,67 @@ impl MainWindow {
                     search_c.grab_focus();
                     return glib::Propagation::Stop;
                 }
+                if ctrl && (key == gdk::Key::a || key == gdk::Key::A) && !search_c.has_focus() {
+                    sel_c.select_all();
+                    return glib::Propagation::Stop;
+                }
                 if key == gdk::Key::Escape {
                     if !search_c.text().is_empty() {
                         search_c.set_text("");
+                    } else if sb_c.is_active() || sel_c.selection().size() > 1 {
+                        sel_c.unselect_all();
+                        sb_c.set_active(false);
                     } else if let Some(w) = win_weak.upgrade() {
                         w.set_visible(false);
                     }
                     return glib::Propagation::Stop;
                 }
-                if let Some(id) = selected_clip_id(&sel_c) {
+                let ids = selected_clip_ids(&sel_c);
+                if !ids.is_empty() {
                     if ctrl && (key == gdk::Key::p || key == gdk::Key::P) {
-                        act_c(UiAction::TogglePin(id));
+                        if ids.len() == 1 {
+                            act_c(UiAction::TogglePin(ids[0]));
+                        } else {
+                            act_c(UiAction::TogglePinClips(ids));
+                        }
                         return glib::Propagation::Stop;
                     }
                     if ctrl && (key == gdk::Key::q || key == gdk::Key::Q) {
-                        act_c(UiAction::AddToQueue(id));
+                        if ids.len() == 1 {
+                            act_c(UiAction::AddToQueue(ids[0]));
+                        } else {
+                            act_c(UiAction::AddClipsToQueue(ids));
+                        }
                         return glib::Propagation::Stop;
                     }
                     if ctrl && (key == gdk::Key::m || key == gdk::Key::M) {
-                        act_c(UiAction::PromptMoveClip(id));
+                        if ids.len() == 1 {
+                            act_c(UiAction::PromptMoveClip(ids[0]));
+                        } else {
+                            act_c(UiAction::PromptMoveClips(ids));
+                        }
                         return glib::Propagation::Stop;
                     }
-                    if key == gdk::Key::F2 {
-                        act_c(UiAction::PromptRenameClip(id));
+                    if key == gdk::Key::F2 && ids.len() == 1 {
+                        act_c(UiAction::PromptRenameClip(ids[0]));
                         return glib::Propagation::Stop;
                     }
                     if key == gdk::Key::Delete && !search_c.has_focus() {
-                        act_c(UiAction::DeleteClip(id));
+                        if ids.len() == 1 {
+                            act_c(UiAction::DeleteClip(ids[0]));
+                        } else {
+                            act_c(UiAction::DeleteClips(ids));
+                        }
                         return glib::Propagation::Stop;
                     }
                     if (key == gdk::Key::Return || key == gdk::Key::KP_Enter)
                         && !search_c.has_focus()
                     {
-                        act_c(UiAction::CopyClip(id));
+                        if ids.len() == 1 {
+                            act_c(UiAction::CopyClip(ids[0]));
+                        } else {
+                            act_c(UiAction::CopyClipsCombined(ids));
+                        }
                         return glib::Propagation::Stop;
                     }
                 }
@@ -725,14 +994,20 @@ impl MainWindow {
             &self.store.borrow(),
             &self.ephemeral.borrow(),
             &self.model,
+            &self.selection,
+            &self.list_view,
+            &self.scrolled,
             &self.stack,
             &self.status_label,
             &self.nav_state.borrow(),
             self.search_entry.text().as_str(),
+            false,
+            self.select_btn.is_active(),
         );
     }
 
     fn reload_spaces_sidebar(&self) {
+        self.reloading_spaces.set(true);
         let selected_space = self.nav_state.borrow().space_id;
         while let Some(child) = self.spaces_list.first_child() {
             self.spaces_list.remove(&child);
@@ -805,24 +1080,35 @@ impl MainWindow {
                 self.spaces_list.select_row(Some(&row));
             }
         }
+        self.reloading_spaces.set(false);
     }
 }
 
-fn selected_clip_id(selection: &SingleSelection) -> Option<i64> {
-    let obj = selection.selected_item()?;
-    let boxed = obj.downcast::<glib::BoxedAnyObject>().ok()?;
-    let id = boxed.borrow::<ClipRecord>().id;
-    Some(id)
+fn selected_clip_ids(selection: &MultiSelection) -> Vec<i64> {
+    super::bitset_positions(&selection.selection())
+        .into_iter()
+        .filter_map(|pos| {
+            selection
+                .item(pos)
+                .and_downcast::<glib::BoxedAnyObject>()
+                .map(|b| b.borrow::<ClipRecord>().id)
+        })
+        .collect()
 }
 
 fn reload_list(
     store: &Store,
     ephemeral: &EphemeralStore,
     model: &gio::ListStore,
+    selection: &MultiSelection,
+    list_view: &ListView,
+    scrolled: &ScrolledWindow,
     stack: &Stack,
     status_label: &Label,
     nav: &NavSelection,
     query: &str,
+    reset_view: bool,
+    keep_empty_selection: bool,
 ) {
     let filter = ClipFilter {
         query: if query.trim().is_empty() {
@@ -838,18 +1124,28 @@ fn reload_list(
         offset: 0,
     };
 
-    let mut clips = Vec::new();
-    // Prepend memory-only ephemeral clips in All Clips view when no search query is active
-    if !nav.pinned_only && nav.space_id.is_none() && nav.kind.is_none() && nav.kinds.is_empty() && query.trim().is_empty() {
-        clips.extend(ephemeral.list());
-    }
-    clips.extend(store.list_clips(&filter).unwrap_or_default());
+    let persistent = store.list_clips(&filter).unwrap_or_default();
+    let eph = if !nav.pinned_only
+        && nav.space_id.is_none()
+        && nav.kind.is_none()
+        && nav.kinds.is_empty()
+        && query.trim().is_empty()
+    {
+        ephemeral.list()
+    } else {
+        Vec::new()
+    };
+    let clips = super::merge_and_sort_clips(persistent, eph);
     let count = clips.len();
-    let objects: Vec<glib::BoxedAnyObject> = clips
-        .into_iter()
-        .map(glib::BoxedAnyObject::new)
-        .collect();
-    model.splice(0, model.n_items(), &objects);
+    super::sync_clip_multi_list_view(
+        model,
+        selection,
+        list_view,
+        scrolled,
+        clips,
+        reset_view,
+        keep_empty_selection,
+    );
 
     if count == 0 {
         stack.set_visible_child_name("empty");
@@ -865,6 +1161,8 @@ fn reload_list(
 struct RowWidgets {
     card: GtkBox,
     clip_id: Rc<Cell<i64>>,
+    check_btn: CheckButton,
+    syncing_check: Rc<Cell<bool>>,
     thumb: Image,
     swatch: DrawingArea,
     swatch_rgba: Rc<Cell<(f64, f64, f64, f64)>>,
@@ -877,12 +1175,16 @@ struct RowWidgets {
 
 fn build_row_factory(
     thumbs_dir: PathBuf,
+    selection: MultiSelection,
+    select_btn: ToggleButton,
     on_action: Rc<dyn Fn(UiAction)>,
 ) -> SignalListItemFactory {
     let factory = SignalListItemFactory::new();
 
     {
         let on_action_setup = Rc::clone(&on_action);
+        let sel_setup = selection.clone();
+        let sb_setup = select_btn.clone();
         factory.connect_setup(move |_f, obj| {
             let Some(item) = obj.downcast_ref::<ListItem>() else {
                 return;
@@ -890,6 +1192,49 @@ fn build_row_factory(
 
             let row_box = GtkBox::new(Orientation::Horizontal, 10);
             row_box.add_css_class("pf-clip-row");
+
+            let check_btn = CheckButton::builder()
+                .valign(Align::Center)
+                .focus_on_click(false)
+                .can_focus(false)
+                .build();
+            check_btn.add_css_class("pf-row-check");
+            sb_setup
+                .bind_property("active", &check_btn, "visible")
+                .sync_create()
+                .build();
+
+            let syncing_check = Rc::new(Cell::new(false));
+            {
+                let item_weak = item.downgrade();
+                let sel_c = sel_setup.clone();
+                let sync_c = Rc::clone(&syncing_check);
+                check_btn.connect_toggled(move |cb| {
+                    if sync_c.get() {
+                        return;
+                    }
+                    if let Some(li) = item_weak.upgrade() {
+                        let pos = li.position();
+                        if pos != gtk4::INVALID_LIST_POSITION {
+                            if cb.is_active() {
+                                sel_c.select_item(pos, false);
+                            } else {
+                                sel_c.unselect_item(pos);
+                            }
+                        }
+                    }
+                });
+            }
+            {
+                let cb_c = check_btn.clone();
+                let sync_c = Rc::clone(&syncing_check);
+                item.connect_selected_notify(move |li| {
+                    sync_c.set(true);
+                    cb_c.set_active(li.is_selected());
+                    sync_c.set(false);
+                });
+            }
+            row_box.append(&check_btn);
 
             let thumb = Image::new();
             thumb.set_pixel_size(44);
@@ -959,6 +1304,8 @@ fn build_row_factory(
                 .icon_name("non-starred-symbolic")
                 .tooltip_text("Pin / Unpin (Ctrl+P)")
                 .has_frame(false)
+                .focus_on_click(false)
+                .can_focus(false)
                 .valign(Align::Center)
                 .build();
             pin_btn.add_css_class("pf-row-action");
@@ -977,6 +1324,8 @@ fn build_row_factory(
                 .icon_name("edit-copy-symbolic")
                 .tooltip_text("Copy to clipboard (Enter)")
                 .has_frame(false)
+                .focus_on_click(false)
+                .can_focus(false)
                 .valign(Align::Center)
                 .build();
             copy_btn.add_css_class("pf-row-action");
@@ -995,6 +1344,8 @@ fn build_row_factory(
                 .icon_name("user-trash-symbolic")
                 .tooltip_text("Delete clip (Del)")
                 .has_frame(false)
+                .focus_on_click(false)
+                .can_focus(false)
                 .valign(Align::Center)
                 .build();
             del_btn.add_css_class("pf-row-action");
@@ -1013,6 +1364,8 @@ fn build_row_factory(
                 .icon_name("list-add-symbolic")
                 .tooltip_text("Add to Paste Queue (Ctrl+Q)")
                 .has_frame(false)
+                .focus_on_click(false)
+                .can_focus(false)
                 .valign(Align::Center)
                 .build();
             queue_btn.add_css_class("pf-row-action");
@@ -1051,6 +1404,8 @@ fn build_row_factory(
             let widgets = Rc::new(RowWidgets {
                 card: row_box.clone(),
                 clip_id,
+                check_btn,
+                syncing_check,
                 thumb,
                 swatch,
                 swatch_rgba,
@@ -1099,6 +1454,9 @@ fn build_row_factory(
         w.card.add_css_class(card_css_class(clip.kind, clip.id < 0));
 
         w.clip_id.set(clip.id);
+        w.syncing_check.set(true);
+        w.check_btn.set_active(item.is_selected());
+        w.syncing_check.set(false);
         w.chip_icon.set_icon_name(Some(kind_icon_name(clip.kind)));
         w.kind_badge.set_text(kind_display_name(clip.kind));
         if let Some(ref title) = clip.title {

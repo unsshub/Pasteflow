@@ -620,6 +620,16 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Update a clip's `last_used_at` timestamp (e.g., when re-copied from PasteFlow)
+    /// so it rises to the top of its section in recency order.
+    pub fn touch_clip(&mut self, id: i64, now_ms: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE clips SET last_used_at = ?1 WHERE id = ?2",
+            params![now_ms, id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Move a clip to another Space.
     pub fn move_to_space(&mut self, id: i64, space_id: i64) -> Result<bool> {
         let changed = self.conn.execute(
@@ -640,16 +650,28 @@ impl Store {
 
     /// Delete a clip, remove unreferenced blobs/thumbnails, and truncate WAL.
     pub fn delete_clip(&mut self, id: i64) -> Result<bool> {
+        Ok(self.delete_clips(&[id])? > 0)
+    }
+
+    /// Delete multiple clips in a single transaction, remove unreferenced blobs/thumbnails,
+    /// and truncate WAL once.
+    pub fn delete_clips(&mut self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let tx = self.conn.transaction()?;
-        let (blob_keys, thumb_keys) = collect_clip_files_tx(&tx, &[id])?;
-        let deleted = tx.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        let (blob_keys, thumb_keys) = collect_clip_files_tx(&tx, ids)?;
+        let mut deleted = 0usize;
+        for &id in ids {
+            deleted += tx.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        }
         tx.commit()?;
 
         if deleted > 0 {
             self.cleanup_unreferenced_files(&blob_keys, &thumb_keys)?;
             self.wal_checkpoint_truncate()?;
         }
-        Ok(deleted > 0)
+        Ok(deleted)
     }
 
     /// Clear unpinned clips (or all clips if `include_pinned` is true), clean blobs, and truncate WAL.
@@ -1804,6 +1826,74 @@ mod tests {
         assert_eq!(imported.len(), 1);
         assert!(imported[0].pinned);
         assert_eq!(imported[0].title.as_deref(), Some("Docs Link"));
+    }
+
+    #[test]
+    fn touch_clip_bumps_unpinned_to_top_below_pinned() {
+        let (_dir, mut store) = test_store();
+        let cfg = Config::default();
+
+        let pinned_id = match store.insert_raw_clip(&raw_text("pinned", 100), &cfg).unwrap() {
+            InsertOutcome::Inserted(c) => c.id,
+            _ => unreachable!(),
+        };
+        store.set_pinned(pinned_id, true).unwrap();
+
+        let old_id = match store.insert_raw_clip(&raw_text("older", 200), &cfg).unwrap() {
+            InsertOutcome::Inserted(c) => c.id,
+            _ => unreachable!(),
+        };
+        let new_id = match store.insert_raw_clip(&raw_text("newer", 300), &cfg).unwrap() {
+            InsertOutcome::Inserted(c) => c.id,
+            _ => unreachable!(),
+        };
+
+        let before: Vec<i64> = store
+            .list_clips(&ClipFilter::recent(10))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(before, vec![pinned_id, new_id, old_id]);
+
+        assert!(store.touch_clip(old_id, 400).unwrap());
+
+        let after: Vec<i64> = store
+            .list_clips(&ClipFilter::recent(10))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(after, vec![pinned_id, old_id, new_id]);
+    }
+
+    #[test]
+    fn delete_clips_removes_multiple_in_one_batch() {
+        let (_dir, mut store) = test_store();
+        let cfg = Config::default();
+
+        let mut ids = Vec::new();
+        for i in 1..=5 {
+            let id = match store
+                .insert_raw_clip(&raw_text(&format!("item-{i}"), i * 100), &cfg)
+                .unwrap()
+            {
+                InsertOutcome::Inserted(c) => c.id,
+                _ => unreachable!(),
+            };
+            ids.push(id);
+        }
+
+        let removed = store.delete_clips(&[ids[0], ids[2], ids[4]]).unwrap();
+        assert_eq!(removed, 3);
+
+        let remaining: Vec<i64> = store
+            .list_clips(&ClipFilter::recent(10))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(remaining, vec![ids[3], ids[1]]);
     }
 
     fn walk_files(dir: &Path) -> usize {
